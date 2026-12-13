@@ -1030,6 +1030,85 @@ const cleanTickerSymbol = (raw) =>
     .trim();
 
 /**
+ * Splits total traded volume into Buying vs Selling volume and computes
+ * % more volume by dominant side (Buyers vs Sellers).
+ * Uses explicit buyVolume/sellVolume when present; otherwise uses standard
+ * OHLCV Intraday Candle-Path Decomposition.
+ */
+function computeVolumeOrderFlow(stock: any) {
+  const totalVol = Math.max(0, Math.round(Number(stock.volume || 0)));
+  let buyVol = 0;
+  let sellVol = 0;
+  let method: 'Exact Feed' | 'OHLCV Split' = 'OHLCV Split';
+
+  if (
+    Number.isFinite(Number(stock.buyVolume)) &&
+    Number.isFinite(Number(stock.sellVolume)) &&
+    Number(stock.buyVolume) + Number(stock.sellVolume) > 0
+  ) {
+    buyVol = Math.max(0, Math.round(Number(stock.buyVolume)));
+    sellVol = Math.max(0, Math.round(Number(stock.sellVolume)));
+    method = 'Exact Feed';
+  } else if (totalVol > 0) {
+    const high = Number(stock.high || 0);
+    const low = Number(stock.low || 0);
+    const close = Number(stock.ltp || 0);
+    const range = high - low;
+    let buyRatio = 0.5;
+
+    if (range > 0 && close >= low && close <= high) {
+      const rawOpen = Number(stock.open);
+      const fallbackOpen = Number(stock.prevClose || close);
+      const open =
+        Number.isFinite(rawOpen) && rawOpen > 0
+          ? Math.min(high, Math.max(low, rawOpen))
+          : Math.min(high, Math.max(low, fallbackOpen));
+
+      if (close >= open) {
+        const buyPath = range;
+        const sellPath = Math.max(0, open - low) + Math.max(0, high - close);
+        buyRatio = buyPath / Math.max(buyPath + sellPath, 1e-9);
+      } else {
+        const buyPath = Math.max(0, high - open) + Math.max(0, close - low);
+        const sellPath = range;
+        buyRatio = buyPath / Math.max(buyPath + sellPath, 1e-9);
+      }
+    } else {
+      const chg = Number(stock.changePct || 0);
+      buyRatio = Math.min(0.85, Math.max(0.15, 0.5 + chg * 0.08));
+    }
+
+    buyRatio = Math.min(0.95, Math.max(0.05, buyRatio));
+    buyVol = Math.round(totalVol * buyRatio);
+    sellVol = Math.max(0, totalVol - buyVol);
+  }
+
+  const denom = Math.max(buyVol + sellVol, 1);
+  const buyPct = Number(((buyVol / denom) * 100).toFixed(1));
+  const sellPct = Number((100 - buyPct).toFixed(1));
+  const signedEdgePct = Number((buyPct - sellPct).toFixed(1));
+  const absEdgePct = Number(Math.abs(signedEdgePct).toFixed(1));
+  const dominantSide: 'BUYERS' | 'SELLERS' | 'BALANCED' =
+    signedEdgePct >= 1 ? 'BUYERS' : signedEdgePct <= -1 ? 'SELLERS' : 'BALANCED';
+  const dominantRatio =
+    dominantSide === 'BUYERS'
+      ? Number((buyVol / Math.max(sellVol, 1)).toFixed(2))
+      : Number((sellVol / Math.max(buyVol, 1)).toFixed(2));
+
+  return {
+    buyVol,
+    sellVol,
+    buyPct,
+    sellPct,
+    signedEdgePct,
+    absEdgePct,
+    dominantSide,
+    dominantRatio,
+    method,
+  };
+}
+
+/**
  * Evaluates 4 Core Momentum rules + 4 Base rules for each stock
  */
 function evaluateStock(stock) {
@@ -1219,6 +1298,9 @@ function parseSmartCsv(csvText, sourceLabel = 'CSV Upload') {
     ltp: findCol(['ltp', 'price', 'close', 'last', 'cmp'], 1),
     changePct: findCol(['%chg', 'chg%', 'change%', 'changepct', 'pchange'], 2),
     volume: findCol(['volume', 'vol', 'qty'], 3),
+    buyVolume: findCol(['buyvol', 'buyvolume', 'buyqty', 'buyingvol'], -1),
+    sellVolume: findCol(['sellvol', 'sellvolume', 'sellqty', 'sellingvol'], -1),
+    open: findCol(['open'], -1),
     rvol: findCol(['rvol', 'relvol'], -1),
     rvolChangePct: findCol(['rvolchg', 'rvol%', 'rvolchangepct'], -1),
     rsi: findCol(['rsi'], -1),
@@ -1241,6 +1323,9 @@ function parseSmartCsv(csvText, sourceLabel = 'CSV Upload') {
 
     const chg = cols.changePct !== -1 ? cleanNum(parts[cols.changePct]) : 0;
     const vol = cols.volume !== -1 ? cleanNum(parts[cols.volume]) : 1000000;
+    const buyVol = cols.buyVolume !== -1 ? cleanNum(parts[cols.buyVolume]) : NaN;
+    const sellVol = cols.sellVolume !== -1 ? cleanNum(parts[cols.sellVolume]) : NaN;
+    const openVal = cols.open !== -1 ? cleanNum(parts[cols.open]) : NaN;
     const rvol = cols.rvol !== -1 ? cleanNum(parts[cols.rvol]) : 1.25;
     const rvolChg =
       cols.rvolChangePct !== -1 ? cleanNum(parts[cols.rvolChangePct]) : Number(((rvol - 1) * 100).toFixed(1));
@@ -1254,6 +1339,9 @@ function parseSmartCsv(csvText, sourceLabel = 'CSV Upload') {
       ltp,
       changePct: Number.isNaN(chg) ? 0 : chg,
       volume: Number.isNaN(vol) ? 1000000 : vol,
+      buyVolume: Number.isNaN(buyVol) ? undefined : buyVol,
+      sellVolume: Number.isNaN(sellVol) ? undefined : sellVol,
+      open: Number.isNaN(openVal) ? undefined : openVal,
       rvol: Number.isNaN(rvol) ? 1.25 : rvol,
       rvolChangePct: Number.isNaN(rvolChg) ? 15 : rvolChg,
       rsi: Number.isNaN(rsi) ? 55 : rsi,
@@ -1437,6 +1525,10 @@ function transformGitHubMarketData(payload: any, sourceUrl: string) {
         prevBar && Number(prevBar[4]) > 0
           ? Number(Number(prevBar[4]).toFixed(2))
           : Number((ltp / (1 + changePct / 100 || 1)).toFixed(2));
+      const open =
+        latestBar && Number(latestBar[1]) > 0
+          ? Number(Number(latestBar[1]).toFixed(2))
+          : prevClose;
       const high =
         latestBar && Number(latestBar[2]) > 0 ? Number(Number(latestBar[2]).toFixed(2)) : ltp;
       const low =
@@ -1496,6 +1588,8 @@ function transformGitHubMarketData(payload: any, sourceUrl: string) {
         ltp,
         changePct,
         volume,
+        buyVolume: item.buyVolume,
+        sellVolume: item.sellVolume,
         rvol,
         rvolChangePct,
         rsi,
@@ -1509,6 +1603,7 @@ function transformGitHubMarketData(payload: any, sourceUrl: string) {
         orb15m,
         pcr,
         oiChangePct,
+        open,
         high,
         low,
         prevClose,
@@ -1964,10 +2059,13 @@ export default function App() {
               ltp: row.ltp,
               changePct: row.changePct ?? existing.changePct,
               volume: row.volume || existing.volume,
+              buyVolume: row.buyVolume ?? existing.buyVolume,
+              sellVolume: row.sellVolume ?? existing.sellVolume,
               rvol: row.rvol || existing.rvol,
               rvolChangePct: row.rvolChangePct ?? existing.rvolChangePct,
               rsi: row.rsi || existing.rsi,
               atrPct: row.atrPct || existing.atrPct,
+              open: row.open || existing.open,
               high: row.high || existing.high,
               low: row.low || existing.low,
               prevClose: row.prevClose || existing.prevClose,
@@ -1986,6 +2084,8 @@ export default function App() {
               ltp,
               changePct: row.changePct ?? 0,
               volume: row.volume || 1200000,
+              buyVolume: row.buyVolume,
+              sellVolume: row.sellVolume,
               rvol: row.rvol || 1.25,
               rvolChangePct: row.rvolChangePct ?? 18.0,
               rsi: row.rsi || (bull ? 58.5 : 42.0),
@@ -1999,6 +2099,7 @@ export default function App() {
               orb15m: bull ? 'BREAKOUT' : 'INSIDE',
               pcr: bull ? 1.08 : 0.82,
               oiChangePct: bull ? 6.5 : -4.2,
+              open: row.open,
               high: row.high || Number((ltp * 1.015).toFixed(2)),
               low: row.low || Number((ltp * 0.985).toFixed(2)),
               prevClose: row.prevClose || Number((ltp / (1 + (row.changePct || 0) / 100)).toFixed(2)),
@@ -2414,6 +2515,7 @@ export default function App() {
         ...s,
         ev: evaluateStock(s),
         plan: computeTradePlan(s, capital, riskPct, mtfLeverage),
+        flow: computeVolumeOrderFlow(s),
       }))
       .filter((s) => {
         if (universeFilter !== 'ALL' && s.universe !== universeFilter) return false;
@@ -2436,6 +2538,9 @@ export default function App() {
       .sort((a, b) => {
         if (screenerSortBy === 'symbol') return a.symbol.localeCompare(b.symbol) * dirMult;
         if (screenerSortBy === 'coreScore') return (a.ev.coreScore - b.ev.coreScore) * dirMult;
+        if (screenerSortBy === 'buyPct') return (a.flow.buyPct - b.flow.buyPct) * dirMult;
+        if (screenerSortBy === 'buySellEdge')
+          return (a.flow.signedEdgePct - b.flow.signedEdgePct) * dirMult;
         if (screenerSortBy === 'emaDiff') {
           const dA = (a.ema9 - a.ema21) / Math.max(a.ema21, 1);
           const dB = (b.ema9 - b.ema21) / Math.max(b.ema21, 1);
@@ -2470,6 +2575,7 @@ export default function App() {
       ...found,
       ev: evaluateStock(found),
       plan: computeTradePlan(found, capital, riskPct, mtfLeverage),
+      flow: computeVolumeOrderFlow(found),
     };
   }, [stocks, inspectedSymbol, capital, riskPct, mtfLeverage]);
 
@@ -2586,7 +2692,7 @@ export default function App() {
   const auditedStocks = useMemo(() => {
     const dirMult = auditSortDir === 'asc' ? 1 : -1;
     return stocks
-      .map((s) => ({ ...s, ev: evaluateStock(s) }))
+      .map((s) => ({ ...s, ev: evaluateStock(s), flow: computeVolumeOrderFlow(s) }))
       .filter((s) => {
         if (auditScoreFilter === 'core4' && s.ev.coreScore < 4) return false;
         if (auditScoreFilter === 'strong6' && s.ev.totalScore < 6) return false;
@@ -2604,6 +2710,9 @@ export default function App() {
       .sort((a, b) => {
         if (auditSortBy === 'symbol') return a.symbol.localeCompare(b.symbol) * dirMult;
         if (auditSortBy === 'totalScore') return (a.ev.totalScore - b.ev.totalScore) * dirMult;
+        if (auditSortBy === 'buyPct') return (a.flow.buyPct - b.flow.buyPct) * dirMult;
+        if (auditSortBy === 'buySellEdge')
+          return (a.flow.signedEdgePct - b.flow.signedEdgePct) * dirMult;
         if (['core1Ema', 'core2Stoch', 'core3Supertrend', 'core4Vwap'].includes(auditSortBy)) {
           const vA = a.ev[auditSortBy] ? 1 : 0;
           const vB = b.ev[auditSortBy] ? 1 : 0;
@@ -2636,6 +2745,12 @@ export default function App() {
       'LTP',
       '%Chg',
       'Volume',
+      'Buy_Vol',
+      'Sell_Vol',
+      'Buy_Pct',
+      'Sell_Pct',
+      'Dominant_Side',
+      'More_By_Pct',
       'RVOL',
       'RVOL_Chg%',
       'RSI',
@@ -2655,6 +2770,12 @@ export default function App() {
         s.ltp,
         s.changePct,
         s.volume,
+        s.flow.buyVol,
+        s.flow.sellVol,
+        `${s.flow.buyPct}%`,
+        `${s.flow.sellPct}%`,
+        s.flow.dominantSide,
+        `${s.flow.signedEdgePct >= 0 ? '+' : ''}${s.flow.signedEdgePct}%`,
         s.rvol,
         s.rvolChangePct,
         s.rsi,
@@ -3108,6 +3229,8 @@ export default function App() {
                       <option value="changePct">% Chg</option>
                       <option value="ltp">LTP (₹)</option>
                       <option value="volume">Volume</option>
+                      <option value="buyPct">Buy Vol Share (%)</option>
+                      <option value="buySellEdge">Buyer / Seller % More</option>
                       <option value="rvol">RVOL</option>
                       <option value="rvolChangePct">RVOL Chg%</option>
                       <option value="rsi">RSI (14)</option>
@@ -3148,6 +3271,8 @@ export default function App() {
                         { key: 'ltp', label: 'LTP (₹)', align: 'right', def: 'desc' },
                         { key: 'changePct', label: '% Chg', align: 'right', def: 'desc' },
                         { key: 'volume', label: 'Vol', align: 'right', def: 'desc' },
+                        { key: 'buyPct', label: 'Buy / Sell Vol', align: 'left', def: 'desc' },
+                        { key: 'buySellEdge', label: 'Buyer / Seller %', align: 'right', def: 'desc' },
                         { key: 'rvol', label: 'RVOL', align: 'right', def: 'desc' },
                         { key: 'rvolChangePct', label: 'RVOL Chg%', align: 'right', def: 'desc' },
                         { key: 'rsi', label: 'RSI', align: 'right', def: 'desc' },
@@ -3168,7 +3293,7 @@ export default function App() {
                                 : 'descending'
                               : undefined
                           }
-                          className={`py-3 px-2.5 font-semibold ${
+                          className={`py-3 px-2.5 font-semibold whitespace-nowrap ${
                             col.align === 'right'
                               ? 'text-right'
                               : col.align === 'center'
@@ -3267,6 +3392,47 @@ export default function App() {
 
                           <td className="py-2.5 px-2.5 text-right font-mono text-slate-200 whitespace-nowrap">
                             {formatVolume(s.volume)}
+                          </td>
+
+                          <td
+                            className="py-2.5 px-2.5 font-mono whitespace-nowrap"
+                            title={`${s.flow.method}: Buy ${formatVolume(s.flow.buyVol)} (${s.flow.buyPct}%) / Sell ${formatVolume(s.flow.sellVol)} (${s.flow.sellPct}%)`}
+                          >
+                            <div className="text-[11px] leading-tight space-y-0.5">
+                              <div className="text-emerald-400 font-semibold">
+                                B: {formatVolume(s.flow.buyVol)}
+                              </div>
+                              <div className="text-rose-400 font-semibold">
+                                S: {formatVolume(s.flow.sellVol)}
+                              </div>
+                            </div>
+                            <div className="mt-1 h-1.5 w-24 rounded-full bg-rose-500/40 overflow-hidden flex">
+                              <div
+                                className="h-full bg-emerald-400"
+                                style={{ width: `${s.flow.buyPct}%` }}
+                              />
+                            </div>
+                          </td>
+
+                          <td className="py-2.5 px-2.5 text-right font-mono whitespace-nowrap">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold border ${
+                                s.flow.dominantSide === 'BUYERS'
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                  : s.flow.dominantSide === 'SELLERS'
+                                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                  : 'bg-slate-800 border-slate-700 text-slate-300'
+                              }`}
+                            >
+                              {s.flow.dominantSide === 'BUYERS'
+                                ? `Buyers +${s.flow.absEdgePct.toFixed(1)}%`
+                                : s.flow.dominantSide === 'SELLERS'
+                                ? `Sellers +${s.flow.absEdgePct.toFixed(1)}%`
+                                : `Balanced ${s.flow.absEdgePct.toFixed(1)}%`}
+                            </span>
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              {s.flow.buyPct.toFixed(0)}% B / {s.flow.sellPct.toFixed(0)}% S
+                            </div>
                           </td>
 
                           <td
@@ -4000,7 +4166,12 @@ export default function App() {
             </section>
 
             <section className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-              <div className="overflow-x-auto">
+              <div
+                className="overflow-x-auto"
+                role="region"
+                aria-label="Top 50 Parameter Audit Matrix Table"
+                tabIndex={0}
+              >
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-950 border-b border-slate-800 text-[10px] uppercase text-slate-400 select-none">
@@ -4009,6 +4180,8 @@ export default function App() {
                         { key: 'ltp', label: 'LTP', align: 'right', def: 'desc' },
                         { key: 'changePct', label: '% Chg', align: 'right', def: 'desc' },
                         { key: 'volume', label: 'Vol', align: 'right', def: 'desc' },
+                        { key: 'buyPct', label: 'Buy / Sell Vol', align: 'left', def: 'desc' },
+                        { key: 'buySellEdge', label: 'Buyer / Seller %', align: 'right', def: 'desc' },
                         { key: 'rvol', label: 'RVOL', align: 'right', def: 'desc' },
                         { key: 'rvolChangePct', label: 'RVOL Chg%', align: 'right', def: 'desc' },
                         { key: 'rsi', label: 'RSI', align: 'right', def: 'desc' },
@@ -4021,7 +4194,15 @@ export default function App() {
                       ].map((col) => (
                         <th
                           key={col.key}
-                          className={`py-3 px-2.5 font-semibold ${
+                          scope="col"
+                          aria-sort={
+                            auditSortBy === col.key
+                              ? auditSortDir === 'asc'
+                                ? 'ascending'
+                                : 'descending'
+                              : undefined
+                          }
+                          className={`py-3 px-2.5 font-semibold whitespace-nowrap ${
                             col.align === 'right'
                               ? 'text-right'
                               : col.align === 'center'
@@ -4031,6 +4212,7 @@ export default function App() {
                         >
                           <button
                             type="button"
+                            aria-description="Sortable"
                             onClick={() =>
                               toggleSort(
                                 col.key,
@@ -4038,7 +4220,8 @@ export default function App() {
                                 auditSortDir,
                                 setAuditSortBy,
                                 setAuditSortDir,
-                                col.def
+                                col.def,
+                                col.label
                               )
                             }
                             className={`group inline-flex items-center gap-1 hover:text-cyan-300 ${
@@ -4068,22 +4251,61 @@ export default function App() {
                       );
                       return (
                         <tr key={s.symbol} className="hover:bg-slate-800/50">
-                          <td className="py-2.5 px-2.5 font-mono font-bold text-cyan-300">
+                          <td className="py-2.5 px-2.5 font-mono font-bold text-cyan-300 whitespace-nowrap">
                             {s.symbol}
                           </td>
-                          <td className="py-2.5 px-2.5 text-right font-mono text-white">
+                          <td className="py-2.5 px-2.5 text-right font-mono text-white whitespace-nowrap">
                             ₹{formatINR(s.ltp)}
                           </td>
                           <td
-                            className={`py-2.5 px-2.5 text-right font-mono font-bold ${
+                            className={`py-2.5 px-2.5 text-right font-mono font-bold whitespace-nowrap ${
                               s.changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
                             }`}
                           >
                             {s.changePct >= 0 ? '+' : ''}
                             {s.changePct.toFixed(2)}%
                           </td>
-                          <td className="py-2.5 px-2.5 text-right font-mono text-slate-300">
+                          <td className="py-2.5 px-2.5 text-right font-mono text-slate-300 whitespace-nowrap">
                             {formatVolume(s.volume)}
+                          </td>
+                          <td
+                            className="py-2.5 px-2.5 font-mono whitespace-nowrap"
+                            title={`${s.flow.method}: Buy ${formatVolume(s.flow.buyVol)} (${s.flow.buyPct}%) / Sell ${formatVolume(s.flow.sellVol)} (${s.flow.sellPct}%)`}
+                          >
+                            <div className="text-[11px] leading-tight space-y-0.5">
+                              <div className="text-emerald-400 font-semibold">
+                                B: {formatVolume(s.flow.buyVol)}
+                              </div>
+                              <div className="text-rose-400 font-semibold">
+                                S: {formatVolume(s.flow.sellVol)}
+                              </div>
+                            </div>
+                            <div className="mt-1 h-1.5 w-20 rounded-full bg-rose-500/40 overflow-hidden flex">
+                              <div
+                                className="h-full bg-emerald-400"
+                                style={{ width: `${s.flow.buyPct}%` }}
+                              />
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-2.5 text-right font-mono whitespace-nowrap">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                s.flow.dominantSide === 'BUYERS'
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                  : s.flow.dominantSide === 'SELLERS'
+                                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                  : 'bg-slate-800 border-slate-700 text-slate-300'
+                              }`}
+                            >
+                              {s.flow.dominantSide === 'BUYERS'
+                                ? `Buyers +${s.flow.absEdgePct.toFixed(1)}%`
+                                : s.flow.dominantSide === 'SELLERS'
+                                ? `Sellers +${s.flow.absEdgePct.toFixed(1)}%`
+                                : `Balanced ${s.flow.absEdgePct.toFixed(1)}%`}
+                            </span>
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              {s.flow.buyPct.toFixed(0)}% B / {s.flow.sellPct.toFixed(0)}% S
+                            </div>
                           </td>
                           <td className="py-2.5 px-2.5 text-right font-mono text-cyan-300">
                             {s.rvol.toFixed(2)}x
@@ -4364,6 +4586,67 @@ export default function App() {
                   <span className="font-mono font-bold text-cyan-300">
                     {inspectedStock.plan.mtfQty} shares (Margin ₹
                     {inspectedStock.plan.mtfMargin.toLocaleString('en-IN')})
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Buy / Sell Volume Split & Buyer/Seller Dominance */}
+            <div className="space-y-2.5 pt-2 border-t border-slate-800">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold uppercase tracking-wider text-slate-400">
+                  Buy / Sell Volume Split
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">
+                  {inspectedStock.flow.method}
+                </span>
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2.5 text-xs font-mono">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <div className="text-[10px] font-sans text-slate-400">Buy Volume</div>
+                    <div className="text-sm font-bold text-emerald-400">
+                      {formatVolume(inspectedStock.flow.buyVol)}{' '}
+                      <span className="text-[11px] font-normal">
+                        ({inspectedStock.flow.buyPct.toFixed(1)}%)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[10px] font-sans text-slate-400">Sell Volume</div>
+                    <div className="text-sm font-bold text-rose-400">
+                      {formatVolume(inspectedStock.flow.sellVol)}{' '}
+                      <span className="text-[11px] font-normal">
+                        ({inspectedStock.flow.sellPct.toFixed(1)}%)
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="h-2 w-full rounded-full bg-rose-500/40 overflow-hidden flex">
+                  <div
+                    className="h-full bg-emerald-400"
+                    style={{ width: `${inspectedStock.flow.buyPct}%` }}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between pt-1 border-t border-slate-800/80">
+                  <span className="font-sans text-slate-400">Net Dominance:</span>
+                  <span
+                    className={`font-bold ${
+                      inspectedStock.flow.dominantSide === 'BUYERS'
+                        ? 'text-emerald-300'
+                        : inspectedStock.flow.dominantSide === 'SELLERS'
+                        ? 'text-rose-300'
+                        : 'text-slate-300'
+                    }`}
+                  >
+                    {inspectedStock.flow.dominantSide === 'BUYERS'
+                      ? `Buyers +${inspectedStock.flow.absEdgePct.toFixed(1)}% (${inspectedStock.flow.dominantRatio}x)`
+                      : inspectedStock.flow.dominantSide === 'SELLERS'
+                      ? `Sellers +${inspectedStock.flow.absEdgePct.toFixed(1)}% (${inspectedStock.flow.dominantRatio}x)`
+                      : `Balanced (${inspectedStock.flow.absEdgePct.toFixed(1)}%)`}
                   </span>
                 </div>
               </div>
