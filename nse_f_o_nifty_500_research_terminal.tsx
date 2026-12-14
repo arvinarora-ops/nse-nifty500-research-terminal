@@ -56,9 +56,11 @@ import {
 // 0. GITHUB LIVE DATA FEED CONFIGURATION & STORAGE KEYS
 // ----------------------------------------------------------------------------
 const DEFAULT_GITHUB_DATA_URL =
-  'https://raw.githubusercontent.com/arvinarora-ops/nse-alphadesk/main/market_data.json';
-const FALLBACK_GITHUB_PAGES_DATA_URL =
   'https://arvinarora-ops.github.io/nse-alphadesk/market_data.json';
+const FALLBACK_GITHUB_PAGES_DATA_URL =
+  'https://cdn.jsdelivr.net/gh/arvinarora-ops/nse-alphadesk@main/market_data.json';
+const RAW_GITHUB_FALLBACK_URL =
+  'https://raw.githubusercontent.com/arvinarora-ops/nse-alphadesk/main/market_data.json';
 const GITHUB_SOURCE_BLOB_URL =
   'https://github.com/arvinarora-ops/nse-alphadesk/blob/main/market_data.json';
 
@@ -1766,20 +1768,131 @@ function transformGitHubMarketData(payload: any, sourceUrl: string) {
   };
 }
 
+const TV_SECTOR_TICKER_MAP: Record<string, string> = {
+  Banking: 'NSE:BANKNIFTY',
+  'Financial Services': 'NSE:CNXFINANCE',
+  IT: 'NSE:CNXIT',
+  Pharma: 'NSE:CNXPHARMA',
+  Auto: 'NSE:CNXAUTO',
+  FMCG: 'NSE:CNXFMCG',
+  Metal: 'NSE:CNXMETAL',
+  Energy: 'NSE:CNXENERGY',
+  Infra: 'NSE:CNXINFRA',
+  Realty: 'NSE:CNXREALTY',
+  'PSU Bank': 'NSE:CNXPSUBANK',
+};
+
+async function overlayLiveTradingViewMarketData(payload: any): Promise<any> {
+  if (!payload || !Array.isArray(payload.stocks) || !payload.stocks.length) return payload;
+  try {
+    const tickers = Array.from(
+      new Set([
+        'NSE:NIFTY',
+        ...Object.values(TV_SECTOR_TICKER_MAP),
+        ...payload.stocks.map((s: any) => `NSE:${String(s.symbol || '').replace(/\.NS$/i, '').toUpperCase()}`),
+      ])
+    );
+    const cols = ['close', 'open', 'high', 'low', 'change', 'volume', 'RSI', 'EMA20', 'EMA50', 'EMA200', 'relative_volume_10d_calc'];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7500);
+    const resp = await fetch('https://scanner.tradingview.com/india/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify({ symbols: { tickers }, columns: cols }),
+      signal: ctrl.signal,
+      cache: 'no-store',
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return payload;
+    const tvJson = await resp.json();
+    if (!tvJson || !Array.isArray(tvJson.data) || !tvJson.data.length) return payload;
+
+    const map = new Map<string, Record<string, any>>();
+    for (const row of tvJson.data) {
+      if (row && row.s && Array.isArray(row.d)) {
+        const obj: Record<string, any> = {};
+        cols.forEach((c, i) => { obj[c] = row.d[i]; });
+        map.set(row.s, obj);
+      }
+    }
+
+    const n50 = map.get('NSE:NIFTY');
+    if (n50 && typeof n50.close === 'number' && payload.nifty50) {
+      payload.nifty50.price = Number(n50.close.toFixed(2));
+      if (typeof n50.change === 'number') payload.nifty50.chg1d = Number(n50.change.toFixed(2));
+    }
+
+    if (Array.isArray(payload.sectors)) {
+      for (const sec of payload.sectors) {
+        const tvSym = TV_SECTOR_TICKER_MAP[sec.name];
+        const tv = tvSym ? map.get(tvSym) : null;
+        if (tv && typeof tv.close === 'number') {
+          sec.price = Number(tv.close.toFixed(2));
+          if (typeof tv.change === 'number') sec.chg1d = Number(tv.change.toFixed(2));
+        }
+      }
+    }
+
+    let updated = 0;
+    for (const s of payload.stocks) {
+      const clean = String(s.symbol || '').replace(/\.NS$/i, '').toUpperCase();
+      const tv = map.get(`NSE:${clean}`);
+      if (!tv || typeof tv.close !== 'number' || tv.close <= 0) continue;
+      s.price = Number(tv.close.toFixed(2));
+      if (typeof tv.change === 'number') s.chg1d = Number(tv.change.toFixed(2));
+      if (typeof tv.volume === 'number' && tv.volume > 0) s.volume = Math.round(tv.volume);
+      if (typeof tv.RSI === 'number') s.rsi = Number(tv.RSI.toFixed(1));
+      if (typeof tv.EMA20 === 'number') s.ema20 = Number(tv.EMA20.toFixed(2));
+      if (typeof tv.EMA50 === 'number') s.ema50 = Number(tv.EMA50.toFixed(2));
+      if (typeof tv.EMA200 === 'number') s.ema200 = Number(tv.EMA200.toFixed(2));
+      if (typeof tv.relative_volume_10d_calc === 'number' && tv.relative_volume_10d_calc > 0) {
+        s.rvol = Number(tv.relative_volume_10d_calc.toFixed(2));
+      }
+      if (typeof tv.high === 'number' && typeof tv.low === 'number' && tv.high > tv.low) {
+        s.closePosPct = Number((((tv.close - tv.low) / (tv.high - tv.low)) * 100).toFixed(1));
+      }
+      updated++;
+    }
+
+    if (updated > 0) {
+      const nowIST = new Date().toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit', month: 'short', year: 'numeric',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true,
+      }) + ' IST';
+      const todayIST = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+      payload.meta = {
+        ...(payload.meta || {}),
+        fetchedAt: nowIST,
+        lastTradingDate: todayIST,
+        source: `Live NSE Browser Feed (${updated} stocks via TradingView Live Scan)`,
+      };
+    }
+  } catch {
+    // Preserve GitHub snapshot cleanly if TradingView is unreachable
+  }
+  return payload;
+}
+
 /**
- * Fetches GitHub JSON (market_data.json) or GitHub CSV with mirror fallback & cache-busting
+ * Fetches GitHub JSON (market_data.json) or GitHub CSV with Indian-ISP-safe mirrors + direct browser live NSE overlay
  */
 async function fetchGitHubFeedWithFallback(configuredUrl: string) {
-  const primaryUrl = normalizeGitHubFileUrl(configuredUrl);
-  const candidates = [primaryUrl];
-  if (primaryUrl === DEFAULT_GITHUB_DATA_URL) {
-    candidates.push(FALLBACK_GITHUB_PAGES_DATA_URL);
-  }
+  const rawPrimary = normalizeGitHubFileUrl(configuredUrl);
+  const isDefaultAlphadesk =
+    rawPrimary === DEFAULT_GITHUB_DATA_URL ||
+    rawPrimary === FALLBACK_GITHUB_PAGES_DATA_URL ||
+    rawPrimary === RAW_GITHUB_FALLBACK_URL;
+
+  const candidates = isDefaultAlphadesk
+    ? [DEFAULT_GITHUB_DATA_URL, FALLBACK_GITHUB_PAGES_DATA_URL, RAW_GITHUB_FALLBACK_URL]
+    : [rawPrimary, DEFAULT_GITHUB_DATA_URL, FALLBACK_GITHUB_PAGES_DATA_URL];
 
   let lastError = 'Unable to reach GitHub feed.';
   for (const url of candidates) {
     try {
-      const res = await fetchWithTimeout(appendCacheBuster(url), 12000);
+      const timeoutMs = url.includes('raw.githubusercontent.com') ? 3500 : 7500;
+      const res = await fetchWithTimeout(appendCacheBuster(url), timeoutMs);
       if (!res.ok) {
         lastError = `HTTP ${res.status} from ${url}`;
         continue;
@@ -1788,7 +1901,8 @@ async function fetchGitHubFeedWithFallback(configuredUrl: string) {
       const trimmed = text.trim();
       if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         const parsed = JSON.parse(trimmed);
-        const transformed = transformGitHubMarketData(parsed, url);
+        const liveParsed = await overlayLiveTradingViewMarketData(parsed);
+        const transformed = transformGitHubMarketData(liveParsed, url);
         if (transformed) {
           return { kind: 'json' as const, data: transformed, url };
         }
@@ -2236,16 +2350,27 @@ export default function App() {
     }
   }, [syncMode, sheetUrl, syncFromGitHub, mergeImportedRows]);
 
-  // Automatic Initial Sync on Mount + Refresh when Tab Regains Focus
+  // Automatic Initial Sync on Mount + Refresh when Tab Regains Focus or Wakes from Safari/iPad bfcache
   useEffect(() => {
     handleSyncNow();
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        handleSyncNow();
-      }
+      if (document.visibilityState === 'visible') handleSyncNow();
     };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) handleSyncNow();
+    };
+    const onFocus = () => handleSyncNow();
+    const onOnline = () => handleSyncNow();
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+    };
   }, [handleSyncNow]);
 
   // Countdown Timer Effect
